@@ -6,15 +6,15 @@
 #include <c10/util/Half.h>
 #include <c10/cuda/CUDAException.h>  // For C10_CUDA_CHECK and C10_CUDA_KERNEL_LAUNCH_CHECK
 
-#ifndef USE_ROCM
+//#ifndef USE_ROCM
     #include <cub/block/block_load.cuh>
     #include <cub/block/block_store.cuh>
     #define ROCM_ONLY(x) 
-#else
+/*#else
     #include <hipcub/hipcub.hpp>
     namespace cub = hipcub;
     #define ROCM_ONLY(x) x
-#endif
+#endif*/
 
 #include "causal_conv1d.h"
 #include "causal_conv1d_common.h"
