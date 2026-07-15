@@ -9,9 +9,11 @@
 #ifndef USE_ROCM
     #include <cub/block/block_load.cuh>
     #include <cub/block/block_store.cuh>
+    #define ROCM_ONLY(x) 
 #else
     #include <hipcub/hipcub.hpp>
     namespace cub = hipcub;
+    #define ROCM_ONLY(x) x
 #endif
 
 #include "causal_conv1d.h"
@@ -137,37 +139,23 @@ void causal_conv1d_fwd_kernel(ConvParamsBase params) {
 template<int kNThreads, int kWidth, typename input_t, typename weight_t>
 void causal_conv1d_fwd_launch(ConvParamsBase &params, cudaStream_t stream) {
     static constexpr int kNElts = sizeof(input_t) == 4 ? 4 : 8;
-    
-    auto launch_kernel = [&](auto kIsVecLoad) {
-        using Ktraits = Causal_conv1d_fwd_kernel_traits<kNThreads, kWidth, 
-                        kIsVecLoad.value, input_t, weight_t>;
+    BOOL_SWITCH(params.seqlen % kNElts == 0, kIsVecLoad, [&] {
+        using Ktraits = Causal_conv1d_fwd_kernel_traits<kNThreads, kWidth, kIsVecLoad, input_t, weight_t>;
         constexpr int kSmemSize = Ktraits::kSmemSize;
         dim3 grid(params.batch, params.dim);
+
         auto kernel = &causal_conv1d_fwd_kernel<Ktraits>;
 
         if (kSmemSize >= 48 * 1024) {
-            #ifndef USE_ROCM
+            // There is a slight signature discrepancy in HIP and CUDA "FuncSetAttribute" function.
             C10_CUDA_CHECK(cudaFuncSetAttribute(
-                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemSize));
-            #else
-            C10_CUDA_CHECK(cudaFuncSetAttribute(
-                (void *) kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemSize));
-            std::cerr << "Warning (causal_conv1d fwd launch): attempting to set "
-                     << "maxDynamicSharedMemorySize on an AMD GPU which is currently "
-                     << "a non-op (in ROCm versions <= 6.1). This might lead to "
-                     << "undefined behavior.\n" << std::endl;
-            #endif
+                ROCM_ONLY((void *)) kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemSize));
+            ROCM_ONLY(std::cerr << "Warning (causal_conv1d fwd launch): attempting to set maxDynamicSharedMemorySize on an AMD GPU which is currently a non-op (in ROCm versions <= 6.1). This might lead to undefined behavior. \n" << std::endl);
         }
-
         kernel<<<grid, Ktraits::kNThreads, kSmemSize, stream>>>(params);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    };
 
-    if (params.seqlen % kNElts == 0) {
-        launch_kernel(std::bool_constant<true>{});
-    } else {
-        launch_kernel(std::bool_constant<false>{});
-    }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    });
 }
 
 template<typename input_t, typename weight_t>
@@ -326,6 +314,11 @@ void causal_conv1d_channellast_fwd_kernel(ConvParamsBase params) {
     for (int i = 0; i < kLPerThread; ++i) {
         out_vals[i] = bias_val;
         const int seq_idx_cur = !kHasSeqIdx ? 0 : seq_idx_thread[i + kWidth - 1];
+        // For padding tokens (seq_idx < 0), we skip the computation and set the output to 0.
+        if (seq_idx_cur < 0) {
+            out_vals[i] = 0.f;
+            continue;
+        }
         #pragma unroll
         for (int w = 0; w < kWidth; ++w) {
             if constexpr (!kHasSeqIdx) {
